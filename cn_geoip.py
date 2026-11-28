@@ -7,13 +7,18 @@
 from __future__ import annotations
 
 import bisect
+import http.client
 import ipaddress
+import json
 import os
+import queue
 import random
 import socket
+import ssl
 import struct
 import threading
 import time
+import urllib.parse
 import urllib.request
 from typing import Dict, List, Optional, Tuple
 
@@ -128,6 +133,40 @@ CN_DOMAINS = {
     "ip.cn",
     "myip.ipip.net",
     "ipip.net",
+    "bytecdn.cn",
+    "bytefcdn.com",
+    "bytegecko.com",
+    "bytegoofy.com",
+    "bytelb.net",
+    "bytetcc.com",
+    "bytedns1.com",
+    "douyinstatic.com",
+    "douyinliving.com",
+    "douyinact.com",
+    "toutiaovod.com",
+    "toutiaocdn.com",
+    "toutiaoapi.com",
+    "toutiaoimg.com",
+    "zijieapi.com",
+    "volces.com",
+    "volccdn.com",
+    "volcengine.com",
+    "bilivideo.net",
+    "biliapi.cn",
+    "xiaohongshu.net",
+    "kwaicdn.com",
+    "kuaishouzt.com",
+    "weiyun.com",
+    "qcloud.com",
+    "qcloudcdn.com",
+    "cdnhwc1.com",
+    "cdnhwc2.com",
+    "kunluncan.com",
+    "alikunlun.com",
+    "jdcloud.com",
+    "baidubce.com",
+    "bdydns.com",
+    "alidns.com",
 }
 
 # 常见国外视频、AI、社媒与开发平台域名
@@ -633,42 +672,207 @@ def _parse_dns_a_response(packet: bytes, expected_tx_id: int) -> List[str]:
     return ips
 
 
+class _PhysicalHTTPSConnection(http.client.HTTPSConnection):
+    """强制通过指定物理网卡（IP_UNICAST_IF）建立到 DoH 服务器的 TLS 连接。"""
+
+    def __init__(
+        self,
+        doh_ip: str,
+        sni_host: str,
+        physical_ip: Optional[str],
+        physical_if_index: Optional[int],
+        timeout: float = 2.0,
+        context: Optional[ssl.SSLContext] = None,
+    ) -> None:
+        super().__init__(host=doh_ip, port=443, timeout=timeout, context=context)
+        self._sni_host = sni_host
+        self._physical_ip = physical_ip
+        self._physical_if_index = physical_if_index
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(self.timeout)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if self._physical_if_index:
+                sock.setsockopt(
+                    socket.IPPROTO_IP,
+                    IP_UNICAST_IF,
+                    struct.pack("!I", int(self._physical_if_index)),
+                )
+            if self._physical_ip:
+                sock.bind((self._physical_ip, 0))
+            sock.connect((self.host, self.port))
+            if self._tunnel_host:
+                self.sock = sock
+                self._tunnel()
+            self.sock = self._context.wrap_socket(sock, server_hostname=self._sni_host)
+        except Exception:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
+
+
 class PhysicalDnsResolver:
-    """通过物理网卡（IP_UNICAST_IF）直接向国内公共 DNS 解析真实 IPv4 地址，避开 VPN FakeIP。"""
+    """
+    通过物理网卡（IP_UNICAST_IF）走国内 DoH（443 端口 Keep-Alive 连接池）解析真实 IPv4，
+    彻底避开商业 VPN 对 53 端口的封锁与 FakeIP 污染。
+    """
+
+    DEFAULT_DOH_SERVERS: Tuple[Tuple[str, str], ...] = (
+        ("223.5.5.5", "dns.alidns.com"),
+        ("223.6.6.6", "dns.alidns.com"),
+        ("1.12.12.12", "doh.pub"),
+    )
 
     def __init__(self, ttl_seconds: int = 300) -> None:
         self._ttl = ttl_seconds
-        self._cache: Dict[str, Tuple[float, str]] = {}
+        self._cache: Dict[str, Tuple[float, List[str]]] = {}
+        self._inflight: Dict[str, threading.Event] = {}
         self._lock = threading.Lock()
+        self._pool_lock = threading.Lock()
+        self._pools: Dict[Tuple[str, Optional[str], Optional[int]], queue.LifoQueue] = {}
+        self._last_phys_key: Optional[Tuple[Optional[str], Optional[int]]] = None
+        self._ssl_ctx = ssl.create_default_context()
+
+    def _close_all_pools(self) -> None:
+        with self._pool_lock:
+            pools = list(self._pools.values())
+            self._pools.clear()
+        for q in pools:
+            while True:
+                try:
+                    conn = q.get_nowait()
+                    conn.close()
+                except queue.Empty:
+                    break
+                except Exception:
+                    pass
 
     def clear_cache(self) -> None:
         with self._lock:
             self._cache.clear()
+        self._close_all_pools()
 
-    def resolve(
+    def _ensure_phys_fresh(self, physical_ip: Optional[str], physical_if_index: Optional[int]) -> None:
+        phys_key = (physical_ip, physical_if_index)
+        changed = False
+        with self._lock:
+            if self._last_phys_key is not None and self._last_phys_key != phys_key:
+                changed = True
+                self._cache.clear()
+            self._last_phys_key = phys_key
+        if changed:
+            self._close_all_pools()
+
+    def _get_pool(self, doh_ip: str, physical_ip: Optional[str], physical_if_index: Optional[int]) -> queue.LifoQueue:
+        key = (doh_ip, physical_ip, physical_if_index)
+        with self._pool_lock:
+            q = self._pools.get(key)
+            if q is None:
+                q = queue.LifoQueue(maxsize=4)
+                self._pools[key] = q
+            return q
+
+    def _query_doh_once(
+        self,
+        domain: str,
+        doh_ip: str,
+        sni_host: str,
+        physical_ip: Optional[str],
+        physical_if_index: Optional[int],
+        timeout: float,
+    ) -> Tuple[List[str], int]:
+        """使用物理网卡 Keep-Alive 连接池发起一次 DoH JSON 查询。"""
+        pool = self._get_pool(doh_ip, physical_ip, physical_if_index)
+        path = f"/resolve?name={urllib.parse.quote(domain)}&type=1"
+        headers = {
+            "Host": sni_host,
+            "Accept": "application/dns-json",
+            "Connection": "keep-alive",
+        }
+
+        for attempt in range(2):
+            conn: Optional[_PhysicalHTTPSConnection] = None
+            reused = False
+            try:
+                try:
+                    conn = pool.get_nowait()
+                    reused = True
+                except queue.Empty:
+                    conn = _PhysicalHTTPSConnection(
+                        doh_ip=doh_ip,
+                        sni_host=sni_host,
+                        physical_ip=physical_ip,
+                        physical_if_index=physical_if_index,
+                        timeout=timeout,
+                        context=self._ssl_ctx,
+                    )
+
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout)
+                conn.request("GET", path, headers=headers)
+                resp = conn.getresponse()
+                body = resp.read()
+
+                conn_hdr = (resp.getheader("Connection") or "").lower()
+                if resp.status == 200 and "close" not in conn_hdr:
+                    try:
+                        pool.put_nowait(conn)
+                        conn = None
+                    except queue.Full:
+                        pass
+
+                if resp.status != 200 or not body:
+                    return [], self._ttl
+
+                payload = json.loads(body.decode("utf-8", errors="ignore"))
+                ips: List[str] = []
+                min_ttl = self._ttl
+                for ans in payload.get("Answer") or []:
+                    if int(ans.get("type", 0)) != 1:
+                        continue
+                    ip_str = str(ans.get("data", "")).strip()
+                    try:
+                        ipaddress.IPv4Address(ip_str)
+                    except ValueError:
+                        continue
+                    if not is_fake_ip(ip_str) and ip_str not in ips:
+                        ips.append(ip_str)
+                        ans_ttl = int(ans.get("TTL", self._ttl) or self._ttl)
+                        min_ttl = min(min_ttl, max(60, min(600, ans_ttl)))
+                return ips, min_ttl
+            except Exception:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+                # 若复用的旧连接被服务端关闭，自动新建连接重试一次
+                if reused and attempt == 0:
+                    continue
+                return [], self._ttl
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        return [], self._ttl
+
+    def _query_udp_dns(
         self,
         domain: str,
         physical_ip: Optional[str],
         physical_if_index: Optional[int],
-        dns_servers: Tuple[str, ...] = ("223.5.5.5", "119.29.29.29"),
-        timeout: float = 1.5,
-    ) -> Optional[str]:
-        """解析域名对应的真实 IPv4；若输入本就是 IP 则直接返回。"""
-        host = domain.strip().lower().rstrip(".")
-        if not host:
-            return None
-        try:
-            ipaddress.IPv4Address(host)
-            return host
-        except ValueError:
-            pass
-
-        now = time.time()
-        with self._lock:
-            cached = self._cache.get(host)
-            if cached and cached[0] > now:
-                return cached[1]
-
+        dns_servers: Tuple[str, ...],
+        timeout: float = 0.6,
+    ) -> List[str]:
+        """UDP 53 短超时兜底查询（适用于未封锁 53 端口的网络环境）。"""
         for dns_ip in dns_servers:
             sock: Optional[socket.socket] = None
             try:
@@ -684,15 +888,12 @@ class PhysicalDnsResolver:
                     sock.bind((physical_ip, 0))
 
                 tx_id = random.randint(1, 65535)
-                query = _build_dns_query(host, tx_id)
+                query = _build_dns_query(domain, tx_id)
                 sock.sendto(query, (dns_ip, 53))
                 resp, _ = sock.recvfrom(2048)
-                ips = _parse_dns_a_response(resp, tx_id)
-                for ip_str in ips:
-                    if not is_fake_ip(ip_str):
-                        with self._lock:
-                            self._cache[host] = (now + self._ttl, ip_str)
-                        return ip_str
+                ips = [ip for ip in _parse_dns_a_response(resp, tx_id) if not is_fake_ip(ip)]
+                if ips:
+                    return ips
             except OSError:
                 continue
             finally:
@@ -701,19 +902,121 @@ class PhysicalDnsResolver:
                         sock.close()
                     except OSError:
                         pass
+        return []
 
-        # 物理 DNS 超时时的系统兜底解析（过滤掉 FakeIP）
+    def resolve_all(
+        self,
+        domain: str,
+        physical_ip: Optional[str],
+        physical_if_index: Optional[int],
+        dns_servers: Tuple[str, ...] = ("223.5.5.5", "119.29.29.29"),
+        timeout: float = 2.0,
+        allow_system_fallback: bool = False,
+    ) -> List[str]:
+        """解析域名对应的真实 IPv4 列表（物理网卡 DoH 优先 + Singleflight 去重）。"""
+        host = domain.strip().lower().rstrip(".")
+        if not host:
+            return []
         try:
-            infos = socket.getaddrinfo(host, None, socket.AF_INET)
-            for info in infos:
-                ip_str = info[4][0]
-                if not is_fake_ip(ip_str):
-                    with self._lock:
-                        self._cache[host] = (now + 60, ip_str)
-                    return ip_str
-        except OSError:
+            ipaddress.IPv4Address(host)
+            return [host]
+        except ValueError:
             pass
-        return None
+
+        self._ensure_phys_fresh(physical_ip, physical_if_index)
+
+        while True:
+            now = time.time()
+            wait_ev: Optional[threading.Event] = None
+            is_owner = False
+            with self._lock:
+                cached = self._cache.get(host)
+                if cached and cached[0] > now:
+                    return list(cached[1])
+                existing_ev = self._inflight.get(host)
+                if existing_ev is not None:
+                    wait_ev = existing_ev
+                else:
+                    wait_ev = threading.Event()
+                    self._inflight[host] = wait_ev
+                    is_owner = True
+
+            if not is_owner:
+                wait_ev.wait(timeout=4.0)
+                with self._lock:
+                    cached = self._cache.get(host)
+                    if cached and cached[0] > time.time():
+                        return list(cached[1])
+                # 等待超时或无缓存则下一轮重试
+                continue
+
+            ips: List[str] = []
+            ttl = self._ttl
+            try:
+                # 1. 优先通过物理网卡请求国内 DoH（443 端口不被 VPN 封锁）
+                for doh_ip, sni_host in self.DEFAULT_DOH_SERVERS:
+                    ips, ttl = self._query_doh_once(
+                        host,
+                        doh_ip,
+                        sni_host,
+                        physical_ip,
+                        physical_if_index,
+                        timeout=timeout,
+                    )
+                    if ips:
+                        break
+
+                # 2. DoH 均不可用时做一次短超时 UDP 53 兜底
+                if not ips:
+                    ips = self._query_udp_dns(
+                        host,
+                        physical_ip,
+                        physical_if_index,
+                        dns_servers=dns_servers,
+                        timeout=0.6,
+                    )
+                    ttl = 120
+
+                # 3. 仅在 VPN 已关闭时才允许回退系统默认 DNS（严禁 VPN 开启时误拿海外节点 IP 直连）
+                if not ips and allow_system_fallback:
+                    try:
+                        infos = socket.getaddrinfo(host, None, socket.AF_INET)
+                        for info in infos:
+                            ip_str = info[4][0]
+                            if not is_fake_ip(ip_str) and ip_str not in ips:
+                                ips.append(ip_str)
+                        ttl = 60
+                    except OSError:
+                        pass
+
+                if ips:
+                    with self._lock:
+                        self._cache[host] = (time.time() + ttl, list(ips))
+                return ips
+            finally:
+                with self._lock:
+                    self._inflight.pop(host, None)
+                    wait_ev.set()
+
+    def resolve(
+        self,
+        domain: str,
+        physical_ip: Optional[str],
+        physical_if_index: Optional[int],
+        dns_servers: Tuple[str, ...] = ("223.5.5.5", "119.29.29.29"),
+        timeout: float = 2.0,
+        allow_system_fallback: bool = False,
+    ) -> Optional[str]:
+        """解析域名对应的单个首选真实 IPv4；若输入本就是 IP 则直接返回。"""
+        ips = self.resolve_all(
+            domain=domain,
+            physical_ip=physical_ip,
+            physical_if_index=physical_if_index,
+            dns_servers=dns_servers,
+            timeout=timeout,
+            allow_system_fallback=allow_system_fallback,
+        )
+        return ips[0] if ips else None
 
 
 def extract_sni_or_host(data: bytes) -> Optional[str]:

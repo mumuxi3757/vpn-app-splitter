@@ -8,11 +8,13 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -193,6 +195,7 @@ class AppServerController:
                 on_toggle_engine=self.toggle_engine_state,
                 on_exit=self.shutdown,
                 is_engine_running=lambda: self.engine.is_running,
+                on_system_shutdown=self.engine.emergency_restore_proxy,
             )
             self.tray.start()
 
@@ -203,9 +206,9 @@ class AppServerController:
             self.engine.start(enable_system_proxy=True)
         return self.engine.is_running
 
-    def build_state_payload(self) -> dict:
+    def build_state_payload(self, force_refresh: bool = False) -> dict:
         rules = self.engine.get_all_rules()
-        raw_apps = scan_user_applications(extra_rules=rules)
+        raw_apps = scan_user_applications(extra_rules=rules, force_refresh=force_refresh)
         apps = []
         for a in raw_apps:
             exe = str(a["exe"])
@@ -299,8 +302,11 @@ class AppServerController:
                     else:
                         self.send_response(404)
                         self.end_headers()
-                elif self.path == "/api/state":
-                    self._send_json(controller.build_state_payload())
+                elif self.path == "/api/state" or self.path.startswith("/api/state?"):
+                    parsed = urllib.parse.urlsplit(self.path)
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    force_refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                    self._send_json(controller.build_state_payload(force_refresh=force_refresh))
                 else:
                     self.send_response(404)
                     self.end_headers()
@@ -387,6 +393,21 @@ def main() -> None:
         return
 
     controller = AppServerController(auto_start_engine=True, enable_tray=True)
+
+    def _on_term_signal(_signum: int, _frame: object) -> None:
+        controller.engine.emergency_restore_proxy()
+        if controller.tray:
+            controller.tray.stop()
+        os._exit(0)
+
+    for _sig_name in ("SIGTERM", "SIGINT", "SIGBREAK"):
+        _sig = getattr(signal, _sig_name, None)
+        if _sig is not None:
+            try:
+                signal.signal(_sig, _on_term_signal)
+            except Exception:
+                pass
+
     if not is_bg:
         threading.Timer(0.35, launch_desktop_window).start()
 

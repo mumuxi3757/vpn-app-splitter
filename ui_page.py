@@ -592,7 +592,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   async function refreshState(manual = false) {
     try {
-      const resp = await fetch('/api/state');
+      const url = manual ? '/api/state?refresh=1' : '/api/state';
+      const resp = await fetch(url);
       stateData = await resp.json();
       updateMeta();
       renderList();
@@ -811,7 +812,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   updateSortButtons();
   refreshState(false);
-  setInterval(() => refreshState(false), 2000);
+  setInterval(() => {
+    if (!document.hidden) refreshState(false);
+  }, 3000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) refreshState(false);
+  });
 </script>
 </body>
 </html>

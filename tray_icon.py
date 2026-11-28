@@ -17,6 +17,8 @@ _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 WM_DESTROY = 0x0002
+WM_QUERYENDSESSION = 0x0011
+WM_ENDSESSION = 0x0016
 WM_COMMAND = 0x0111
 WM_USER = 0x0400
 WM_TRAYICON = WM_USER + 20
@@ -117,6 +119,8 @@ _shell32.Shell_NotifyIconW.argtypes = [wt.DWORD, ctypes.POINTER(NOTIFYICONDATAW)
 _shell32.Shell_NotifyIconW.restype = wt.BOOL
 _kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
 _kernel32.GetModuleHandleW.restype = wt.HINSTANCE
+_kernel32.SetProcessShutdownParameters.argtypes = [wt.DWORD, wt.DWORD]
+_kernel32.SetProcessShutdownParameters.restype = wt.BOOL
 
 
 def enable_high_dpi() -> None:
@@ -141,12 +145,14 @@ class SystemTrayGuardian:
         on_toggle_engine: Callable[[], bool],
         on_exit: Callable[[], None],
         is_engine_running: Callable[[], bool],
+        on_system_shutdown: Optional[Callable[[], None]] = None,
     ) -> None:
         self._icon_path = icon_path
         self._on_open_ui = on_open_ui
         self._on_toggle_engine = on_toggle_engine
         self._on_exit = on_exit
         self._is_engine_running = is_engine_running
+        self._on_system_shutdown = on_system_shutdown
         self._hwnd: Optional[int] = None
         self._thread: Optional[threading.Thread] = None
         self._wnd_proc_ref = None
@@ -195,6 +201,11 @@ class SystemTrayGuardian:
             _user32.DestroyMenu(menu)
 
     def _run_loop(self) -> None:
+        try:
+            # 提高关机消息接收优先级，确保在进程被强杀前同步还原系统代理
+            _kernel32.SetProcessShutdownParameters(0x03FF, 0)
+        except Exception:
+            pass
         hinst = _kernel32.GetModuleHandleW(None)
         class_name = "VPNAppSplitterTrayClass"
 
@@ -216,6 +227,26 @@ class SystemTrayGuardian:
                 elif cmd == ID_MENU_EXIT:
                     self.stop()
                     threading.Thread(target=self._on_exit, daemon=True).start()
+                return 0
+            elif msg == WM_QUERYENDSESSION:
+                if self._on_system_shutdown:
+                    try:
+                        self._on_system_shutdown()
+                    except Exception:
+                        pass
+                return 1
+            elif msg == WM_ENDSESSION:
+                if wparam != 0:
+                    if self._on_system_shutdown:
+                        try:
+                            self._on_system_shutdown()
+                        except Exception:
+                            pass
+                    try:
+                        if self._nid:
+                            _shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid))
+                    except Exception:
+                        pass
                 return 0
             elif msg == WM_DESTROY:
                 _user32.PostQuitMessage(0)

@@ -147,6 +147,9 @@ FRIENDLY_APP_NAMES: Dict[str, str] = {
     "quicklook.exe": "QuickLook 空格预览",
     "powertoys.exe": "Microsoft PowerToys",
     "quark.exe": "夸克客户端",
+    "ego.exe": "Ego 浏览器",
+    "doubao.exe": "豆包客户端",
+    "workbuddy.exe": "WorkBuddy",
 }
 
 # 精选常用桌面软件白名单（保证主流浏览器与高频办公社交软件始终可用）
@@ -185,6 +188,10 @@ SUBPROCESS_PARENT_MAP: Dict[str, str] = {
     "steamwebhelper.exe": "steam.exe",
     "language_server_windows_x64.exe": "antigravity.exe",
     "douyin_service.exe": "douyin.exe",
+    "douyin_guard.exe": "douyin.exe",
+    "douyin_tray.exe": "douyin.exe",
+    "douyin_launcher.exe": "douyin.exe",
+    "ego_proxy.exe": "ego.exe",
     "chatgpt-desktop.exe": "chatgpt.exe",
     "ultraviewer_service.exe": "ultraviewer_desktop.exe",
     "哔哩哔哩.exe": "bilibili.exe",
@@ -431,6 +438,25 @@ class MIB_TCPROW_OWNER_PID(ctypes.Structure):
     ]
 
 
+class MIB_IPFORWARDROW(ctypes.Structure):
+    _fields_ = [
+        ("dwForwardDest", wt.DWORD),
+        ("dwForwardMask", wt.DWORD),
+        ("dwForwardPolicy", wt.DWORD),
+        ("dwForwardNextHop", wt.DWORD),
+        ("dwForwardIfIndex", wt.DWORD),
+        ("dwForwardType", wt.DWORD),
+        ("dwForwardProto", wt.DWORD),
+        ("dwForwardAge", wt.DWORD),
+        ("dwForwardNextHopAS", wt.DWORD),
+        ("dwForwardMetric1", wt.DWORD),
+        ("dwForwardMetric2", wt.DWORD),
+        ("dwForwardMetric3", wt.DWORD),
+        ("dwForwardMetric4", wt.DWORD),
+        ("dwForwardMetric5", wt.DWORD),
+    ]
+
+
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
 
@@ -456,6 +482,50 @@ _iphlpapi.GetExtendedTcpTable.argtypes = [
     wt.ULONG,
 ]
 _iphlpapi.GetExtendedTcpTable.restype = wt.DWORD
+
+_iphlpapi.GetIpForwardTable.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(wt.DWORD),
+    wt.BOOL,
+]
+_iphlpapi.GetIpForwardTable.restype = wt.DWORD
+
+
+def _get_default_routes_signature() -> Optional[Tuple[Tuple[int, int, int], ...]]:
+    """
+    通过 Win32 GetIpForwardTable 直接读取内核默认路由（0.0.0.0/0）轻量签名，
+    耗时 <0.5ms 且不创建任何子进程，用于低开销监听 VPN 开关变化。
+    """
+    try:
+        size = wt.DWORD(0)
+        res = _iphlpapi.GetIpForwardTable(None, ctypes.byref(size), False)
+        if res not in (0, 122) or size.value <= 0:
+            return None
+        buf = (ctypes.c_byte * size.value)()
+        res = _iphlpapi.GetIpForwardTable(ctypes.byref(buf), ctypes.byref(size), False)
+        if res != 0:
+            return None
+        num_entries = ctypes.cast(buf, ctypes.POINTER(wt.DWORD)).contents.value
+        row_size = ctypes.sizeof(MIB_IPFORWARDROW)
+        base_addr = ctypes.addressof(buf) + ctypes.sizeof(wt.DWORD)
+        if base_addr + num_entries * row_size > ctypes.addressof(buf) + size.value:
+            return None
+
+        defaults: List[Tuple[int, int, int]] = []
+        for i in range(num_entries):
+            row = MIB_IPFORWARDROW.from_address(base_addr + i * row_size)
+            if row.dwForwardDest == 0 and row.dwForwardMask == 0:
+                defaults.append(
+                    (
+                        int(row.dwForwardIfIndex),
+                        int(row.dwForwardNextHop),
+                        int(row.dwForwardMetric1),
+                    )
+                )
+        defaults.sort()
+        return tuple(defaults)
+    except Exception:
+        return None
 
 
 def get_running_processes() -> Dict[int, str]:
@@ -662,8 +732,21 @@ def get_user_desktop_dirs() -> List[str]:
     return dirs
 
 
-def discover_desktop_apps() -> Dict[str, Tuple[str, str]]:
-    """扫描桌面、任务栏和开始菜单中的真实软件快捷方式，返回 {exe_lower: (显示名, lnk_path)}。"""
+_DESKTOP_APPS_LOCK = threading.Lock()
+_DESKTOP_APPS_CACHE: Optional[Dict[str, Tuple[str, str]]] = None
+_DESKTOP_APPS_CACHE_TS: float = 0.0
+_DESKTOP_APPS_CACHE_TTL: float = 60.0
+
+
+def discover_desktop_apps(force_refresh: bool = False) -> Dict[str, Tuple[str, str]]:
+    """扫描桌面、任务栏和开始菜单中的真实软件快捷方式（默认带 60 秒缓存，避免轮询高 CPU），返回 {exe_lower: (显示名, lnk_path)}。"""
+    global _DESKTOP_APPS_CACHE, _DESKTOP_APPS_CACHE_TS
+    now = time.time()
+    if not force_refresh:
+        with _DESKTOP_APPS_LOCK:
+            if _DESKTOP_APPS_CACHE is not None and (now - _DESKTOP_APPS_CACHE_TS) < _DESKTOP_APPS_CACHE_TTL:
+                return dict(_DESKTOP_APPS_CACHE)
+
     found: Dict[str, Tuple[str, str]] = {}
     desktop_and_pinned = get_user_desktop_dirs() + [
         r"C:\Users\Public\Desktop",
@@ -708,10 +791,17 @@ def discover_desktop_apps() -> Dict[str, Tuple[str, str]]:
             for fname in files:
                 if fname.lower().endswith(".lnk"):
                     _collect_lnk(os.path.join(root, fname), fname)
+
+    with _DESKTOP_APPS_LOCK:
+        _DESKTOP_APPS_CACHE = dict(found)
+        _DESKTOP_APPS_CACHE_TS = time.time()
     return found
 
 
-def scan_user_applications(extra_rules: Optional[Dict[str, str]] = None) -> List[Dict[str, object]]:
+def scan_user_applications(
+    extra_rules: Optional[Dict[str, str]] = None,
+    force_refresh: bool = False,
+) -> List[Dict[str, object]]:
     """
     扫描用户桌面真实软件 + 精选日常软件 + 已设规则软件，
     提取真实高清软件图标，并默认按 A -> Z 字母顺序排列。
@@ -734,7 +824,7 @@ def scan_user_applications(extra_rules: Optional[Dict[str, str]] = None) -> List
             if full:
                 known_paths[mapped] = full
 
-    desktop_apps = discover_desktop_apps()
+    desktop_apps = discover_desktop_apps(force_refresh=force_refresh)
     selected_exes: Dict[str, str] = {}
 
     # 1. 桌面与任务栏扫描出的真实软件
@@ -787,12 +877,61 @@ _INTERNET_SETTINGS_PATH = r"Software\Microsoft\Windows\CurrentVersion\Internet S
 _wininet = ctypes.WinDLL("wininet", use_last_error=True)
 
 
+_BYPASS_LIST = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;192.168.*;<local>"
+
+
+def _is_dead_local_proxy(proxy_server: str) -> bool:
+    """
+    判断代理配置字符串（如 '127.0.0.1:20085' 或 'http=127.0.0.1:20085;...'）
+    是否指向当前本机无人监听的失效死代理，防止还原或残留后导致电脑断网。
+    """
+    s = (proxy_server or "").strip()
+    if not s:
+        return False
+    # 提取类似 127.0.0.1:PORT / localhost:PORT / [::1]:PORT
+    matches = re.findall(r"(?:127\.0\.0\.1|localhost|\[::1\])\s*:\s*(\d+)", s, flags=re.IGNORECASE)
+    if not matches:
+        # 也兼容裸端口写法或不含 host 的非法格式
+        return False
+
+    # 如果除了本地回环之外还显式包含非回环外网代理地址，则不轻易视为本地死代理
+    segments = [seg.strip() for seg in re.split(r"[;\s]+", s) if seg.strip()]
+    for seg in segments:
+        hp = seg.split("=", 1)[-1].strip()
+        if hp and not re.match(r"^(?:127\.0\.0\.1|localhost|\[::1\])\s*:\s*\d+$", hp, flags=re.IGNORECASE):
+            return False
+
+    saw_refused_or_timeout = False
+    for port_s in matches:
+        try:
+            port = int(port_s)
+        except ValueError:
+            continue
+        if port <= 0 or port > 65535:
+            continue
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                # 只要有一个本地端口存活监听中，就不是死代理
+                return False
+        except (ConnectionRefusedError, TimeoutError):
+            saw_refused_or_timeout = True
+        except PermissionError:
+            # 沙盒或权限受限场景无法探测时，宁可不误删
+            return False
+        except OSError:
+            saw_refused_or_timeout = True
+    return saw_refused_or_timeout
+
+
 class SystemProxyHook:
-    """安全接管并还原 Windows 系统代理，使其指向本地进程感知智能网关。"""
+    """安全接管、防篡改守护并还原 Windows 系统代理，避免各种异常退出或重连导致断网。"""
 
     def __init__(self, backup_file: str) -> None:
         self._backup_file = backup_file
         self._active = False
+        self._lock = threading.Lock()
+        self._listen_host = "127.0.0.1"
+        self._listen_port = 18900
         atexit.register(self.restore_if_active)
 
     def _notify_system(self) -> None:
@@ -803,80 +942,148 @@ class SystemProxyHook:
             pass
 
     def enable(self, listen_host: str = "127.0.0.1", listen_port: int = 18900) -> None:
-        # 备份当前状态（仅当当前不是我们自己的网关时才覆盖备份）
-        prev_enable = 0
-        prev_server = ""
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _INTERNET_SETTINGS_PATH, 0, winreg.KEY_READ) as key:
-                try:
-                    prev_enable = int(winreg.QueryValueEx(key, "ProxyEnable")[0])
-                except OSError:
-                    prev_enable = 0
-                try:
-                    prev_server = str(winreg.QueryValueEx(key, "ProxyServer")[0])
-                except OSError:
-                    prev_server = ""
-        except OSError:
-            pass
-
-        if f":{listen_port}" not in prev_server:
-            os.makedirs(os.path.dirname(self._backup_file), exist_ok=True)
-            with open(self._backup_file, "w", encoding="utf-8") as f:
-                json.dump({"ProxyEnable": prev_enable, "ProxyServer": prev_server}, f, ensure_ascii=False)
-
-        bypass_list = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;192.168.*;<local>"
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _INTERNET_SETTINGS_PATH, 0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
-            winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, f"{listen_host}:{listen_port}")
-            winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, bypass_list)
-
-        self._active = True
-        self._notify_system()
-
-    def disable(self) -> None:
-        prev_enable = 0
-        prev_server = ""
-        if os.path.exists(self._backup_file):
+        with self._lock:
+            self._listen_host = listen_host
+            self._listen_port = listen_port
+            prev_enable = 0
+            prev_server = ""
             try:
-                with open(self._backup_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                prev_enable = int(data.get("ProxyEnable", 0))
-                prev_server = str(data.get("ProxyServer", ""))
-            except Exception:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _INTERNET_SETTINGS_PATH, 0, winreg.KEY_READ) as key:
+                    try:
+                        prev_enable = int(winreg.QueryValueEx(key, "ProxyEnable")[0])
+                    except OSError:
+                        prev_enable = 0
+                    try:
+                        prev_server = str(winreg.QueryValueEx(key, "ProxyServer")[0])
+                    except OSError:
+                        prev_server = ""
+            except OSError:
                 pass
 
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _INTERNET_SETTINGS_PATH, 0, winreg.KEY_SET_VALUE) as key:
-                winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, prev_enable)
-                if prev_server:
-                    winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, prev_server)
-        except OSError:
-            pass
+            if f":{listen_port}" not in prev_server:
+                # 若原有备份来源已是无用的关闭/死代理状态，记为安全 0 状态，避免后续还原出死代理
+                if prev_enable == 1 and _is_dead_local_proxy(prev_server):
+                    prev_enable = 0
+                    prev_server = ""
+                os.makedirs(os.path.dirname(self._backup_file), exist_ok=True)
+                with open(self._backup_file, "w", encoding="utf-8") as f:
+                    json.dump({"ProxyEnable": prev_enable, "ProxyServer": prev_server}, f, ensure_ascii=False)
 
-        self._active = False
-        self._notify_system()
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _INTERNET_SETTINGS_PATH, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
+                winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, f"{listen_host}:{listen_port}")
+                winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, _BYPASS_LIST)
+
+            self._active = True
+            self._notify_system()
+
+    def ensure_enabled(self, listen_host: str = "127.0.0.1", listen_port: int = 18900) -> bool:
+        """
+        防篡改守护：检查系统代理是否被商业 VPN 重连静默清零（ProxyEnable=0）。
+        若被重置或指向失效本地死代理，则立即重新拉起指向分流网关；若指向其他存活代理则尊重用户。
+        返回 True 表示本次检测到被重置并已自动恢复。
+        """
+        with self._lock:
+            self._listen_host = listen_host
+            self._listen_port = listen_port
+            target = f"{listen_host}:{listen_port}"
+            enabled = 0
+            server = ""
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _INTERNET_SETTINGS_PATH, 0, winreg.KEY_READ) as key:
+                    try:
+                        enabled = int(winreg.QueryValueEx(key, "ProxyEnable")[0])
+                    except OSError:
+                        enabled = 0
+                    try:
+                        server = str(winreg.QueryValueEx(key, "ProxyServer")[0]).strip()
+                    except OSError:
+                        server = ""
+            except OSError:
+                return False
+
+            if enabled == 1 and server == target:
+                self._active = True
+                return False
+
+            # 如果用户开启了另一个正在监听存活中的第三方代理，不强抢
+            if enabled == 1 and server and f":{listen_port}" not in server and not _is_dead_local_proxy(server):
+                return False
+
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _INTERNET_SETTINGS_PATH, 0, winreg.KEY_SET_VALUE) as key:
+                    winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
+                    winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, target)
+                    winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, _BYPASS_LIST)
+                self._active = True
+                self._notify_system()
+                return True
+            except OSError:
+                return False
+
+    def disable(self) -> None:
+        with self._lock:
+            prev_enable = 0
+            prev_server = ""
+            if os.path.exists(self._backup_file):
+                try:
+                    with open(self._backup_file, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    prev_enable = int(data.get("ProxyEnable", 0))
+                    prev_server = str(data.get("ProxyServer", "")).strip()
+                except Exception:
+                    pass
+
+            # 安全防断网校验：如果备份里的代理就是自己或是一个无人监听的死代理（如历史 20085），强制关闭代理开关
+            if f":{self._listen_port}" in prev_server or _is_dead_local_proxy(prev_server):
+                prev_enable = 0
+                prev_server = ""
+
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _INTERNET_SETTINGS_PATH, 0, winreg.KEY_SET_VALUE) as key:
+                    winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, prev_enable)
+                    winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, prev_server)
+            except OSError:
+                pass
+
+            self._active = False
+            self._notify_system()
 
     def restore_if_active(self) -> None:
         if self._active:
             self.disable()
 
     def cleanup_stale_proxy(self, listen_port: int = 18900) -> None:
-        """如果上次非正常关机导致系统代理仍指向本地网关且端口无人监听，先自动修复防止断网。"""
+        """启动自愈：如果上次异常关机/断电导致系统代理指向本机网关或失效死代理且无人监听，立即自动还原防止断网。"""
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _INTERNET_SETTINGS_PATH, 0, winreg.KEY_READ) as key:
                 enabled = int(winreg.QueryValueEx(key, "ProxyEnable")[0])
-                server = str(winreg.QueryValueEx(key, "ProxyServer")[0])
-            if enabled == 1 and f":{listen_port}" in server:
+                server = str(winreg.QueryValueEx(key, "ProxyServer")[0]).strip()
+            if enabled != 1:
+                return
+
+            if f":{listen_port}" in server:
                 try:
                     with socket.create_connection(("127.0.0.1", listen_port), timeout=0.3):
                         # 已有实例正在监听运行中，绝不干扰
                         return
                 except ConnectionRefusedError:
-                    # 确认端口无人监听才还原残留代理
+                    self._listen_port = listen_port
                     self.disable()
-                except OSError:
-                    # 例如沙盒环境下无 socket 探测权限，不误删代理
                     return
+                except OSError:
+                    return
+
+            if _is_dead_local_proxy(server):
+                self._listen_port = listen_port
+                with self._lock:
+                    try:
+                        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _INTERNET_SETTINGS_PATH, 0, winreg.KEY_SET_VALUE) as key:
+                            winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
+                            winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, "")
+                        self._notify_system()
+                    except OSError:
+                        pass
         except OSError:
             pass
 
@@ -919,6 +1126,20 @@ def set_autostart(enabled: bool, script_path: Optional[str] = None) -> bool:
 
 # ---------------- 物理网卡直连与异步进程感知分流网关 ----------------
 
+def _set_tcp_nodelay(sock_or_writer: object) -> None:
+    """尽量开启 TCP_NODELAY 降低小包握手与交互延迟。"""
+    try:
+        sock = (
+            sock_or_writer.get_extra_info("socket")
+            if hasattr(sock_or_writer, "get_extra_info")
+            else sock_or_writer
+        )
+        if sock is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except Exception:
+        pass
+
+
 def create_physical_bound_socket(
     physical_ip: Optional[str],
     physical_if_index: Optional[int],
@@ -926,6 +1147,7 @@ def create_physical_bound_socket(
 ) -> socket.socket:
     """创建强制绑定物理网卡（IP_UNICAST_IF）的 TCP Socket，完全绕过 sing-tun 默认路由。"""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    _set_tcp_nodelay(sock)
     if nonblocking:
         sock.setblocking(False)
     if physical_if_index:
@@ -974,9 +1196,12 @@ class ProcessAwareSplitEngine:
         self.proxy_hook.cleanup_stale_proxy(self.listen_port)
 
         self._running = False
+        self._proxy_guard_enabled = False
         self._thread: Optional[threading.Thread] = None
         self._monitor_thread: Optional[threading.Thread] = None
         self._monitor_stop = threading.Event()
+        self._last_route_sig: Optional[Tuple[Tuple[int, int, int], ...]] = None
+        self._last_full_topo_ts: float = 0.0
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._server: Optional[asyncio.AbstractServer] = None
         self._stats_lock = threading.Lock()
@@ -1098,7 +1323,10 @@ class ProcessAwareSplitEngine:
         if self._running:
             return
         self.refresh_topology()
+        self._last_route_sig = _get_default_routes_signature()
+        self._last_full_topo_ts = time.time()
         self._running = True
+        self._proxy_guard_enabled = bool(enable_system_proxy)
         ready_event = threading.Event()
         err_holder: List[Exception] = []
 
@@ -1151,29 +1379,67 @@ class ProcessAwareSplitEngine:
         )
 
     def _monitor_topology_loop(self) -> None:
-        """每 3 秒自动检测一次 VPN 虚拟网卡是否在线，关掉 VPN 后自动切换本地直连保护。"""
+        """
+        每 2 秒超轻量监测：
+        1) 用零子进程 Win32 GetIpForwardTable 检查默认路由变化（仅变化或每 60 秒兜底才重跑完整拓扑解析）；
+        2) 若 VPN 重连顺手关掉了系统代理开关，立即自动重新拉起分流接管；
+        3) VPN 关闭后自动切换本地宽带直连保护。
+        """
         last_vpn_state = self.vpn_online
-        while not self._monitor_stop.wait(3.0):
+        while not self._monitor_stop.wait(2.0):
             try:
-                topo = detect_network_topology()
-                self.topology = topo
-                cur_vpn_state = topo.vpn_tun is not None
-                if cur_vpn_state != last_vpn_state:
-                    last_vpn_state = cur_vpn_state
-                    if cur_vpn_state:
+                now = time.time()
+                sig = _get_default_routes_signature()
+                need_full_topo = (
+                    sig is None
+                    or sig != self._last_route_sig
+                    or (now - self._last_full_topo_ts) >= 60.0
+                )
+                if need_full_topo:
+                    old_phys = self.topology.physical
+                    topo = detect_network_topology()
+                    self.topology = topo
+                    self._last_route_sig = sig
+                    self._last_full_topo_ts = now
+
+                    new_phys = topo.physical
+                    old_key = (old_phys.ip, old_phys.if_index) if old_phys else (None, None)
+                    new_key = (new_phys.ip, new_phys.if_index) if new_phys else (None, None)
+                    if old_key != new_key:
+                        self.dns_resolver.clear_cache()
+
+                    cur_vpn_state = topo.vpn_tun is not None
+                    if cur_vpn_state != last_vpn_state:
+                        last_vpn_state = cur_vpn_state
+                        if cur_vpn_state:
+                            self._emit_log(
+                                f"🚀 检测到 VPN 已开启 ({topo.vpn_tun.ip})，已自动恢复按应用分流加速。",
+                                "vpn",
+                            )
+                        else:
+                            self._emit_log(
+                                "🟠 检测到 VPN 已关闭，已自动切换为本地宽带直连（所有软件均可正常上网）。",
+                                "warn",
+                            )
+
+                if self._running and self._proxy_guard_enabled:
+                    if self.proxy_hook.ensure_enabled(self.listen_host, self.listen_port):
                         self._emit_log(
-                            f"🚀 检测到 VPN 已开启 ({topo.vpn_tun.ip})，已自动恢复按应用分流加速。",
-                            "vpn",
-                        )
-                    else:
-                        self._emit_log(
-                            "🟠 检测到 VPN 已关闭，已自动切换为本地宽带直连（所有软件均可正常上网）。",
-                            "warn",
+                            "🔄 检测到系统代理被重置（常见于 VPN 重连），已自动恢复分流接管。",
+                            "info",
                         )
             except Exception:
                 pass
 
+    def emergency_restore_proxy(self) -> None:
+        """供 Windows 关机/注销/系统终止信号同步瞬间调用，立刻关闭代理守护并还原系统网络。"""
+        self._proxy_guard_enabled = False
+        self._running = False
+        self._monitor_stop.set()
+        self.proxy_hook.disable()
+
     def stop(self) -> None:
+        self._proxy_guard_enabled = False
         self._monitor_stop.set()
         if not self._running:
             self.proxy_hook.restore_if_active()
@@ -1215,12 +1481,13 @@ class ProcessAwareSplitEngine:
         except ValueError:
             pass
 
-        # 未知域名：通过物理网卡直接查询国内权威 DNS 拿到真实 IP 后查 GeoIP CN
+        # 未知域名：通过物理网卡 DoH 直接查询国内权威 DNS 拿到真实 IP 后查 GeoIP CN
         phys = self.topology.physical
         real_ip = self.dns_resolver.resolve(
             host,
             physical_ip=phys.ip if phys else None,
             physical_if_index=phys.if_index if phys else None,
+            allow_system_fallback=not self.vpn_online,
         )
         if real_ip:
             if self.geoip.is_cn_ip(real_ip):
@@ -1237,50 +1504,67 @@ class ProcessAwareSplitEngine:
         loop = asyncio.get_running_loop()
         phys = self.topology.physical
 
-        # 1. 通过物理网卡解析真实 IP，避免拿到 sing-tun 的 FakeIP
-        target_ip = target_host
+        # 1. 处理 IP 字面量（IPv6 不强绑 IPv4 物理接口）或通过物理网卡 DoH 解析真实 IPv4 列表
+        target_ips: List[str] = []
         try:
-            ipaddress.IPv4Address(target_host)
+            ip_obj = ipaddress.ip_address(target_host.strip("[]"))
+            if ip_obj.version == 6:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(str(ip_obj), target_port, limit=262144),
+                    timeout=8.0,
+                )
+                _set_tcp_nodelay(writer)
+                return reader, writer
+            target_ips = [str(ip_obj)]
         except ValueError:
-            resolved = await loop.run_in_executor(
+            resolved_ips = await loop.run_in_executor(
                 None,
-                self.dns_resolver.resolve,
+                self.dns_resolver.resolve_all,
                 target_host,
                 phys.ip if phys else None,
                 phys.if_index if phys else None,
+                ("223.5.5.5", "119.29.29.29"),
+                2.0,
+                not self.vpn_online,
             )
-            if not resolved:
-                raise OSError(f"物理网卡 DNS 无法解析域名: {target_host}")
-            target_ip = resolved
+            if not resolved_ips:
+                raise OSError(f"物理网卡 DoH/DNS 无法解析域名: {target_host}")
+            target_ips = resolved_ips[:2]
 
-        # 2. 创建绑定物理网卡接口索引的非阻塞 Socket
-        sock = create_physical_bound_socket(
-            physical_ip=phys.ip if phys else None,
-            physical_if_index=phys.if_index if phys else None,
-            nonblocking=True,
-        )
-        try:
-            await asyncio.wait_for(loop.sock_connect(sock, (target_ip, target_port)), timeout=10.0)
-            reader = asyncio.StreamReader(limit=65536, loop=loop)
-            protocol = asyncio.StreamReaderProtocol(reader, loop=loop)
-            transport, _ = await loop.create_connection(lambda: protocol, sock=sock)
-            writer = asyncio.StreamWriter(transport, protocol, reader, loop)
-            return reader, writer
-        except Exception:
+        # 2. 创建绑定物理网卡接口索引的非阻塞 Socket，最多顺次尝试前 2 个真实 IP
+        last_exc: Optional[Exception] = None
+        for target_ip in target_ips:
+            sock = create_physical_bound_socket(
+                physical_ip=phys.ip if phys else None,
+                physical_if_index=phys.if_index if phys else None,
+                nonblocking=True,
+            )
             try:
-                sock.close()
-            except OSError:
-                pass
-            raise
+                await asyncio.wait_for(loop.sock_connect(sock, (target_ip, target_port)), timeout=8.0)
+                reader = asyncio.StreamReader(limit=262144, loop=loop)
+                protocol = asyncio.StreamReaderProtocol(reader, loop=loop)
+                transport, _ = await loop.create_connection(lambda: protocol, sock=sock)
+                writer = asyncio.StreamWriter(transport, protocol, reader, loop)
+                _set_tcp_nodelay(writer)
+                return reader, writer
+            except Exception as exc:
+                last_exc = exc
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        raise last_exc if last_exc is not None else OSError(f"物理网卡连接失败: {target_host}")
 
     async def _open_vpn_connection(
         self, target_host: str, target_port: int
     ) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         """走默认路由（即 sing-tun 虚拟网卡 172.19.0.1），保障与 VPN 全局加速完全一致。"""
-        return await asyncio.wait_for(
-            asyncio.open_connection(target_host, target_port),
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(target_host, target_port, limit=262144),
             timeout=12.0,
         )
+        _set_tcp_nodelay(writer)
+        return reader, writer
 
     async def _decide_and_connect(
         self, exe_name: str, target_host: str, target_port: int
@@ -1329,7 +1613,7 @@ class ProcessAwareSplitEngine:
     ) -> None:
         try:
             while True:
-                data = await src_reader.read(32768)
+                data = await src_reader.read(262144)
                 if not data:
                     break
                 dst_writer.write(data)
@@ -1352,6 +1636,7 @@ class ProcessAwareSplitEngine:
     ) -> None:
         remote_writer: Optional[asyncio.StreamWriter] = None
         try:
+            _set_tcp_nodelay(client_writer)
             peer = client_writer.get_extra_info("peername")
             client_port = peer[1] if peer else 0
             _, exe_name = self.mapper.get_process_by_client_port(client_port)
