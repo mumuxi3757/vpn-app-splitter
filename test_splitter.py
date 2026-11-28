@@ -157,7 +157,7 @@ def test_doh_dns_cache_routes_and_dead_proxy_guard() -> None:
     assert sig is not None and len(sig) >= 1 and dt_sig < 20.0
 
     # 4. 死代理识别与安全还原防断网验证（还原后立即恢复原注册表状态，不影响线上环境）
-    assert _is_dead_local_proxy("127.0.0.1:20085") is True
+    assert _is_dead_local_proxy("127.0.0.1:19999") is True
     reg_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 
     def _read_proxy_reg() -> tuple[int, str]:
@@ -176,7 +176,7 @@ def test_doh_dns_cache_routes_and_dead_proxy_guard() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         backup_file = os.path.join(tmp, "proxy_backup.json")
         with open(backup_file, "w", encoding="utf-8") as f:
-            f.write('{"ProxyEnable": 1, "ProxyServer": "127.0.0.1:20085"}')
+            f.write('{"ProxyEnable": 1, "ProxyServer": "127.0.0.1:19999"}')
         hook = SystemProxyHook(backup_file=backup_file)
         try:
             hook.disable()

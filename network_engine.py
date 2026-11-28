@@ -882,7 +882,7 @@ _BYPASS_LIST = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;192.168
 
 def _is_dead_local_proxy(proxy_server: str) -> bool:
     """
-    判断代理配置字符串（如 '127.0.0.1:20085' 或 'http=127.0.0.1:20085;...'）
+    判断代理配置字符串（如 '127.0.0.1:19999' 或 'http=127.0.0.1:19999;...'）
     是否指向当前本机无人监听的失效死代理，防止还原或残留后导致电脑断网。
     """
     s = (proxy_server or "").strip()
@@ -1034,7 +1034,7 @@ class SystemProxyHook:
                 except Exception:
                     pass
 
-            # 安全防断网校验：如果备份里的代理就是自己或是一个无人监听的死代理（如历史 20085），强制关闭代理开关
+            # 安全防断网校验：如果备份里的代理就是自己或是一个无人监听的死代理（如历史 19999），强制关闭代理开关
             if f":{self._listen_port}" in prev_server or _is_dead_local_proxy(prev_server):
                 prev_enable = 0
                 prev_server = ""
